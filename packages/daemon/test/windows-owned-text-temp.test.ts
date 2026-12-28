@@ -105,3 +105,54 @@ it.runIf(process.platform === "win32")("a Codex sign-in's folder and login let i
   }
   expect((await login).outcome).toBe("failed");
 }, 60000);
+
+/** A file's owner and this account, by SID. Read with .NET, not with the helper under test. */
+function ownerOf(file: string): { owner: string; me: string } {
+  const [me, owner] = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    [Console]::WriteLine([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    [Console]::WriteLine([IO.File]::GetAccessControl($env:OWNED_FILE).GetOwner([Security.Principal.SecurityIdentifier]).Value)
+  `], { encoding: "utf8", env: { ...process.env, OWNED_FILE: file }, windowsHide: true, timeout: 10_000 }).trimEnd().split(/\r?\n/);
+  return { owner: owner!, me: me! };
+}
+
+// A question put to Windows, for a branch that isn't merged: does rig auth save refuse a login that Codex wrote in an
+// administrator shell? Green is yes. Red shows what was different. GitHub's Windows runner is such a shell.
+it.runIf(process.platform === "win32")("rig auth save refuses an auth.json made in an administrator shell, and takes the same file once this account owns it", async () => {
+  const administrators = "S-1-5-32-544"; // BUILTIN\Administrators
+  const home = mkdtempSync(join(tmpdir(), "openrig-login-owner-"));
+  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const auth = join(home, "auth.json");
+  const setOwner = (sid: string) => execFileSync("icacls", [auth, "/setowner", `*${sid}`], { windowsHide: true, timeout: 10_000, stdio: "pipe" });
+
+  // A fresh copy of the modules: the helper the first test compiled went with its TEMP.
+  vi.resetModules();
+  const { authSave, resolveCodexHome } = await import("../src/domain/codex-auth.js");
+  const { windowsAuthFile } = await import("../src/domain/windows-owned-text.js");
+  const paths = resolveCodexHome({ CODEX_HOME: home });
+  const save = (name: string) => {
+    const answer = authSave(paths, name);
+    return answer.ok ? "saved" : answer.reason;
+  };
+  // The save's own first step, once before the question: a helper that can't be compiled or run throws here, and isn't
+  // taken for a refusal.
+  windowsAuthFile("auth-directory", paths.profileDir);
+
+  // A new file, as any program here makes it.
+  writeFileSync(auth, "{}");
+  const { owner: madeBy, me } = ownerOf(auth);
+  const newFileOwner = madeBy === administrators ? "Administrators" : madeBy === me ? "this account" : "another account";
+  if (madeBy !== administrators) setOwner(administrators); // the save's answer is still worth having
+  const theirs = { ownerIsAdministrators: ownerOf(auth).owner === administrators, save: save("theirs") };
+
+  // The same file with only its owner changed: what explains the refusal, and the way out of it.
+  setOwner(me);
+  const mine = { ownerIsMe: ownerOf(auth).owner === me, save: save("mine") };
+
+  console.log("windows login owner check:", JSON.stringify({ newFileOwner, theirs, mine }));
+  expect({ newFileOwner, theirs, mine }).toEqual({
+    newFileOwner: "Administrators",
+    theirs: { ownerIsAdministrators: true, save: "io_error" },
+    mine: { ownerIsMe: true, save: "saved" },
+  });
+}, 60000);
